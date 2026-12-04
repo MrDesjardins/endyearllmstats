@@ -32,7 +32,14 @@ list-price value of your tokens.
 
 ## Usage
 
-Requires Node 22.15+ (built-in zstd and `node:sqlite`). No dependencies.
+Requires Node 22.15+ (built-in zstd and `node:sqlite`) and ffmpeg for the video. No npm dependencies.
+
+```sh
+node yearend.mjs            # everything: Cursor download, scan, report, PNGs, MP4
+node yearend.mjs --year 2026  # the same, when run after Dec 31
+```
+
+Or step by step:
 
 ```sh
 node wrapped.mjs            # scan, update the ledger, write wrapped-<year>.html
