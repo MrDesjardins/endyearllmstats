@@ -5,3 +5,6 @@ wrapped-*.json
 wrapped-*-png/
 contact.png
 node_modules/
+wrapped-*.mp4
+imports/
+subscriptions.json

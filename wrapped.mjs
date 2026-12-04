@@ -1,9 +1,10 @@
-// LLM Wrapped: year-in-review of your Claude Code + Codex token usage.
+// LLM Wrapped: year-in-review of your coding-agent token usage (Claude Code, Codex, OpenCode, Cursor).
 // Usage: node wrapped.mjs [--year 2026] [--png] [--no-scan]
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { collect, ROOT, canonicalModel } from './collect.mjs';
+import { collect, ROOT, canonicalModel, loadActivity } from './collect.mjs';
+import { extOf } from './activity.mjs';
 import { cost, costWithoutCache } from './pricing.mjs';
 import { render } from './render.mjs';
 
@@ -37,14 +38,25 @@ export function modelName(m) {
   return m.split(/[-_:]/).filter(Boolean).map(w => special[w.toLowerCase()] || (/^[a-z]\d/i.test(w) ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1))).join(' ');
 }
 
+// Cursor model ids carry effort/thinking suffixes ("claude-opus-4-7-thinking-high", "gpt-5.5-medium");
+// "default" is Cursor's Auto mode.
+function cursorModel(m) {
+  if (!m || m === 'default') return 'cursor-auto';
+  let x = m.replace(/-(thinking)?-?(low|medium|high|xhigh|max)?(-thinking)?$/i, '').replace(/-(fast|thinking)$/i, '');
+  const legacy = x.match(/^claude-(\d+)\.(\d+)-([a-z]+)/); // claude-4.6-opus-high-thinking -> claude-opus-4-6
+  if (legacy) x = `claude-${legacy[3]}-${legacy[1]}-${legacy[2]}`;
+  return x;
+}
+
 // ---------- aggregate ----------
 const now = new Date();
 const yearStart = new Date(YEAR, 0, 1), yearEnd = new Date(YEAR + 1, 0, 1);
 const R = recs.filter(r => r.t >= +yearStart && r.t < +yearEnd);
 for (const r of R) {
-  r.m = canonicalModel(r.m);
+  r.m = r.p === 'cursor' ? cursorModel(r.m) : canonicalModel(r.m);
   // OpenCode records carry the router's actual charge (Crowbot) or 0 (local models); others get list-price estimates
-  if (r.p === 'opencode') { r.$ = r.usd || 0; r.$nc = r.$; } else { r.$ = cost(r) ?? 0; r.$nc = costWithoutCache(r) ?? r.$; }
+  if (r.p === 'opencode' || (r.p === 'cursor' && r.usd != null)) { r.$ = r.usd || 0; r.$nc = r.$; } else { r.$ = cost(r) ?? 0; r.$nc = costWithoutCache(r) ?? r.$; }
+  r.$api = r.p === 'opencode' || r.p === 'cursor' ? (cost(r) ?? r.$) : r.$; // API list-price value, for the value-for-money card
   if (r.j) r.j = r.j.replace(/-[0-9a-f]{12,}$/i, '');
   r.d = new Date(r.t);
 }
@@ -53,7 +65,7 @@ const T = { tokens: 0, cost: 0, i: 0, cr: 0, cw: 0, o: 0, r: 0, requests: R.filt
 // Estimated day/model records (from Claude Code's /stats cache) stand for ns sessions and have no exact hour.
 const sessIds = r => r.est ? Array.from({ length: r.ns || 0 }, (_, k) => `${r.s}#${k}`) : [r.s];
 const hourShares = r => { if (!r.est) return [[r.d.getHours(), 1]]; const w = r.hw || [], s = w.reduce((a, b) => a + b, 0); return s ? w.map((v, h) => [h, v / s]) : [[12, 1]]; };
-const months = Array.from({ length: 12 }, () => ({ claude: 0, codex: 0, opencode: 0, cost: 0, models: {} }));
+const months = Array.from({ length: 12 }, () => ({ claude: 0, codex: 0, opencode: 0, cursor: 0, cost: 0, models: {} }));
 const days = {}, dayCost = {}, daySessions = {}, dayModels = {}, dayProjects = {};
 const models = {}, providers = {}, projects = {}, sessions = {};
 const hourDow = Array.from({ length: 7 }, () => Array(24).fill(0));
@@ -136,15 +148,73 @@ const noun = topShare < 0.3 ? 'Model Polyglot' : cacheShare > 0.92 ? 'Context Ho
 
 const coverage = {};
 for (const r of recs) {
-  const k = `${{ claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode' }[r.p]}${r.v ? ' (' + r.v + ')' : ''} · ${r.w === 'wsl' ? 'WSL' : r.w === 't3-cache' ? 'rescued from T3 cache' : 'Windows'}${r.est ? ' · daily estimates from /stats cache' : ''}`;
+  const k = `${{ claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', cursor: 'Cursor' }[r.p]}${r.v ? ' (' + r.v + ')' : ''} · ${r.w === 'wsl' ? 'WSL' : r.w === 't3-cache' ? 'rescued from T3 cache' : r.w === 'cursor.com' ? 'usage CSV export' : 'Windows'}${r.est ? ' · daily estimates from /stats cache' : ''}`;
   const c = (coverage[k] ||= { first: r.t, last: r.t, n: 0 });
   c.first = Math.min(c.first, r.t); c.last = Math.max(c.last, r.t); c.n++;
 }
 
+
+// ---------- value for money ----------
+// subscriptions.json: [{ "name": "Claude Pro", "provider": "claude", "monthly": 20, "since": "2026-01", "until": "2026-12" }]
+let subs = [];
+try { subs = JSON.parse(fs.readFileSync(path.join(ROOT, 'subscriptions.json'), 'utf8')); } catch {}
+const monthsActive = (from, to) => (to.getFullYear() - from.getFullYear()) * 12 + to.getMonth() - from.getMonth() + 1;
+const lastMonth = new Date(Math.min(+now, +yearEnd - 1));
+const value = subs.map(sb => {
+  const mine = R.filter(r => r.p === sb.provider && (!sb.via || r.v === sb.via));
+  if (!mine.length && !sb.since) return null;
+  const first = sb.since ? new Date(sb.since + '-01T12:00') : new Date(mine.reduce((m, r) => Math.min(m, r.t), Infinity));
+  const last = sb.until ? new Date(sb.until + '-01T12:00') : lastMonth;
+  const months = Math.max(0, monthsActive(first, last));
+  const v = mine.reduce((s, r) => s + r.$api, 0), tk = mine.reduce((s, r) => s + tok(r), 0);
+  return { name: sb.name, provider: sb.provider, monthly: sb.monthly, months, paid: months * sb.monthly, value: v, tokens: tk };
+}).filter(Boolean);
+
+// ---------- activity: tools, commands, files, limits ----------
+const A = loadActivity().filter(e => e.t >= +yearStart && e.t < +yearEnd);
+const toolCats = {}, toolCatsByProv = {}, cmds = {}, exts = {}, editedFiles = new Set(), toolNames = {};
+const limitHits = { claude: {}, codex: {} };
+const rlWindows = { '5h': [], week: [] };
+let toolCalls = 0, plan = null;
+for (const e of A) {
+  if (e.a === 'tool') {
+    toolCalls++; add(toolCats, e.cat, 1); add((toolCatsByProv[e.p] ||= {}), e.cat, 1); add(toolNames, e.tool, 1);
+    for (const c of e.cmds || []) add(cmds, c, 1);
+    for (const f of e.files || []) { editedFiles.add(f.toLowerCase()); const x = extOf(f); if (x) add(exts, x, 1); }
+  } else if (e.a === 'limit') add(limitHits.claude, e.win, 1);
+  else if (e.a === 'rl') { rlWindows[e.win]?.push({ t: e.t, pct: e.pct, reset: +e.k.split(':')[2] }); if (e.plan) plan = e.plan; }
+}
+// resets_at drifts a little between events of the same window: merge samples whose reset times are close.
+for (const [w, span] of [['5h', 2.5 * 3600], ['week', 3.5 * 86400]]) {
+  const merged = [];
+  for (const x of rlWindows[w].sort((a, b) => a.reset - b.reset)) {
+    const cur = merged[merged.length - 1];
+    if (cur && x.reset - cur.start < span) { if (x.pct > cur.pct) { cur.pct = x.pct; cur.t = x.t; } }
+    else merged.push({ start: x.reset, t: x.t, pct: x.pct });
+  }
+  rlWindows[w] = merged;
+}
+for (const w of Object.keys(rlWindows)) limitHits.codex[w] = rlWindows[w].filter(x => x.pct >= 100).length;
+const hist5 = Array(10).fill(0);
+for (const x of rlWindows['5h']) hist5[Math.min(9, Math.floor(x.pct / 10))]++;
+const closest = ws => ws.filter(x => x.pct < 100).sort((a, b) => b.pct - a.pct)[0] || null;
+// Estimated tool calls on days covered only by the /stats cache
+const activity = {
+  toolCalls, toolCats, toolCatsByProv, editedFiles: editedFiles.size,
+  cmds: top(cmds).slice(0, 8), exts: top(exts).slice(0, 8), toolNames: top(toolNames).slice(0, 10),
+  limits: {
+    plan, claude: limitHits.claude, codex: limitHits.codex, hist5,
+    windows5h: rlWindows['5h'].length, windowsWeek: rlWindows.week.length,
+    closest5h: closest(rlWindows['5h']), closestWeek: closest(rlWindows.week),
+    peakWeek: rlWindows.week.sort((a, b) => b.pct - a.pct)[0] || null,
+  },
+  since: A.length ? A.reduce((m, e) => Math.min(m, e.t || Infinity), Infinity) : null,
+};
+
 const data = {
   year: YEAR, generated: now.toISOString(), isPartial, daysLeft,
   totals: { ...T, sessions: totalSessions, activeDays: dayList.length, projects: Object.keys(projects).length },
-  months: months.map((m, i) => ({ i, claude: m.claude, codex: m.codex, opencode: m.opencode, cost: m.cost, top: top(m.models).slice(0, 8) })),
+  months: months.map((m, i) => ({ i, claude: m.claude, codex: m.codex, opencode: m.opencode, cursor: m.cursor, cost: m.cost, top: top(m.models).slice(0, 8) })),
   days, dayCost, busiest: bDay, busiestCost: busiestCost && { date: busiestCost[0], cost: busiestCost[1], tokens: days[busiestCost[0]] },
   firstDay: dayList[0], lastDay: dayList[dayList.length - 1],
   streak: longest.len ? { len: longest.len, start: longest.start, end: longest.end } : null, longestBreak,
@@ -158,7 +228,7 @@ const data = {
   pace, projection: isPartial ? { tokens: T.tokens + pace.tokens * daysLeft, cost: T.cost + pace.cost * daysLeft } : null,
   cache: { share: cacheShare, saved: T.nocache - T.cost },
   persona: { title: `The ${timeWord} ${noun}`, timeWord, noun, topShare, avgSession },
-  coverage,
+  coverage, value, activity,
 };
 
 const outFile = path.join(ROOT, `wrapped-${YEAR}.html`);

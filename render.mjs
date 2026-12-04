@@ -13,9 +13,11 @@ const fmtHour = h => `${(h % 12) || 12} ${h < 12 ? 'AM' : 'PM'}`;
 // dark-mode categorical slots (fixed order; colour follows the entity)
 const SERIES = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#0aac23', '#9887ef', '#eb6263'];
 const OTHER = '#5c6370';
-const PROV = { codex: SERIES[0], claude: SERIES[1], opencode: SERIES[2] };
-const PROV_NAME = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode' };
-const PROV_ORDER = ['codex', 'claude', 'opencode'];
+const PROV = { codex: SERIES[0], claude: SERIES[1], opencode: SERIES[2], cursor: SERIES[3] };
+const PROV_NAME = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', cursor: 'Cursor' };
+const PROV_ORDER = ['codex', 'claude', 'opencode', 'cursor'];
+const LANG = { ts: 'TypeScript', tsx: 'TypeScript (TSX)', js: 'JavaScript', mjs: 'JavaScript', jsx: 'JSX', py: 'Python', rs: 'Rust', md: 'Markdown', cs: 'C#', json: 'JSON', html: 'HTML', css: 'CSS', go: 'Go', java: 'Java', kt: 'Kotlin', yml: 'YAML', yaml: 'YAML', toml: 'TOML', ps1: 'PowerShell', sh: 'Shell', sql: 'SQL', svelte: 'Svelte', vue: 'Vue', cpp: 'C++', c: 'C', h: 'C header', swift: 'Swift', rb: 'Ruby', php: 'PHP', txt: 'Text', xml: 'XML', csproj: 'MSBuild' };
+const bars = (rows, color, fmt = fmtInt) => { const mx = rows[0]?.[1] || 1; return rows.map(([k, v], i) => `<div class="rk" data-tip="${esc(k)}: ${fmt(v)}"><span class="no">${i + 1}</span><span class="nm">${esc(k)}</span><span class="vl">${fmt(v)}</span><span class="br"><i style="width:${(v / mx * 100).toFixed(1)}%;background:${typeof color === 'function' ? color(k, i) : color}"></i></span></div>`).join(''); };
 const mTot = m => PROV_ORDER.reduce((s, p) => s + (m[p] || 0), 0);
 
 function ramp(stops) {
@@ -82,6 +84,25 @@ export function render(d, modelName) {
   <svg viewBox="0 0 340 26" class="chart">${bar}</svg>
   <div class="legend">${parts.map(([l, v, c]) => `<span><i style="background:${c}"></i>${l} <b>${pct(v / T.tokens, v / T.tokens < 0.01 ? 1 : 0)}</b></span>`).join('')}</div>`,
     'Most of the volume is the model re-reading cached context on every turn.'));
+
+  // value for money
+  if (d.value?.length) {
+    const paid = d.value.reduce((s, v) => s + v.paid, 0), got = d.value.reduce((s, v) => s + v.value, 0);
+    const mx = Math.max(...d.value.map(v => v.value / (v.paid || 1)), 1);
+    cards.push(card(++n, 'th-green', 'Value for money', `
+  <div class="eyebrow">You paid</div>
+  <div class="hero sm">${fmtUSD(paid)}</div>
+  <div class="sub">and got <b>${fmtUSD(got)}</b> of API-priced work: a <b>${(got / (paid || 1)).toFixed(0)}×</b> return</div>
+  <div class="spacer"></div>
+  <div class="ranks tall">${d.value.map(v => `<div class="rk" data-tip="${esc(v.name)}: ${v.months} months × ${fmtUSD(v.monthly)} = ${fmtUSD(v.paid)} paid · ${fmtUSD(v.value)} of API value · ${fmtTok(v.tokens)} tokens">
+    <span class="no" style="color:${PROV[v.provider]}">●</span><span class="nm">${esc(v.name)}</span><span class="vl">${(v.value / (v.paid || 1)).toFixed(1)}×</span>
+    <span class="br"><i style="width:${(v.value / (v.paid || 1) / mx * 100).toFixed(1)}%;background:${PROV[v.provider]}"></i></span>
+    <span class="meta">${v.months} mo × ${fmtUSD(v.monthly)} = ${fmtUSD(v.paid)} → ${fmtUSD(v.value)} of API value</span></div>`).join('')}</div>
+  <div class="grid2">
+    <div><b>${fmtUSD(paid / Math.max(1, T.activeDays))}</b><span>paid per active day</span></div>
+    <div><b>${fmtUSD(paid / (T.tokens / 1e9))}</b><span>per billion tokens</span></div>
+  </div>`, 'API value = list price of the same tokens (Crowbot priced at list rates too). Plans priced from subscriptions.json.'));
+  }
 
   // 3 — months
   const maxM = Math.max(...d.months.map(mTot), 1), maxC = Math.max(...d.months.map(m => m.cost), 1);
@@ -224,6 +245,27 @@ export function render(d, modelName) {
     <div><b>${fmtTok(T.tokens / T.activeDays)}</b><span>tokens on an average active day</span></div>
   </div>`));
 
+  // rate limits
+  const L = d.activity?.limits;
+  if (L && (L.windows5h || Object.keys(L.claude).length)) {
+    const mxH = Math.max(...L.hist5, 1);
+    const hb = L.hist5.map((v, i) => `<g data-tip="${i * 10}–${i === 9 ? '100+' : i * 10 + 10}% used: ${v} windows"><rect x="${i * 34}" y="0" width="34" height="96" fill="transparent"/>
+      ${v ? `<rect x="${i * 34 + 3}" y="${84 - v / mxH * 80}" width="28" height="${Math.max(1, v / mxH * 80)}" rx="3" fill="${i >= 9 ? '#eb6263' : i >= 7 ? '#d28e05' : '#338ced'}"/>` : ''}
+      <text x="${i * 34 + 17}" y="96" class="ax" text-anchor="middle">${i * 10}</text></g>`).join('');
+    const hits = (L.codex['5h'] || 0) + (L.codex.week || 0) + Object.values(L.claude).reduce((a, b) => a + b, 0);
+    cards.push(card(++n, 'th-orange', 'Limit watch', `
+  <h2>${hits ? `You hit the wall<br>${hits} times` : 'You never hit<br>a limit'}</h2>
+  <p class="lead">${L.closestWeek ? `Closest weekly call: <b>${L.closestWeek.pct}%</b> on ${new Date(L.closestWeek.t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}` : ''}</p>
+  <div class="label">How full each Codex 5-hour window got${L.plan ? ` (ChatGPT ${esc(L.plan)})` : ''}</div>
+  <svg viewBox="0 0 340 100" class="chart"><line x1="0" x2="340" y1="84.5" y2="84.5" class="base"/>${hb}</svg>
+  <div class="scale" style="justify-content:space-between"><span>% of window used →</span><span>${fmtInt(L.windows5h)} windows</span></div>
+  <div class="grid3">
+    <div><b>${L.codex['5h'] || 0}</b><span>Codex 5-hour limits hit</span></div>
+    <div><b>${L.codex.week || 0}</b><span>Codex weekly limits hit</span></div>
+    <div><b>${Object.values(L.claude).reduce((a, b) => a + b, 0)}</b><span>Claude limit messages</span></div>
+  </div>`, 'Claude Code counts only from transcripts that still exist.'));
+  }
+
   // 10 — Claude vs Codex
   const P = d.providers, provs = PROV_ORDER.filter(p => P[p]);
   const row = (l, f, val) => {
@@ -257,6 +299,30 @@ export function render(d, modelName) {
     <span class="br"><i style="width:${(p.tokens / maxP * 100).toFixed(1)}%;background:#00a888"></i></span>
     <span class="meta">${p.sessions} sessions · ${fmtUSD(p.cost)}</span></div>`).join('')}</div>`,
     `${T.projects} projects in total.`));
+
+  // what the agents did
+  const AC = d.activity;
+  if (AC?.toolCalls) {
+    const cats = Object.entries(AC.toolCats).sort((a, b) => b[1] - a[1]).slice(0, 7);
+    cards.push(card(++n, 'th-violet', 'What your agents did', `
+  <h2>${fmtInt(AC.toolCalls)} tool calls</h2>
+  <p class="lead">${fmtInt(AC.toolCalls / Math.max(1, T.activeDays))} a day on average · <b>${fmtInt(AC.editedFiles)}</b> files edited</p>
+  <div class="ranks">${bars(cats, (k, i) => SERIES[i % SERIES.length])}</div>
+  <div class="spacer"></div>
+  <div class="grid2">
+    ${PROV_ORDER.filter(p => AC.toolCatsByProv[p]).slice(0, 4).map(p => { const t = Object.values(AC.toolCatsByProv[p]).reduce((a, b) => a + b, 0); return `<div><b style="color:${PROV[p]}">${fmtInt(t)}</b><span>${PROV_NAME[p]} calls</span></div>`; }).join('')}
+  </div>`, `From transcripts that still exist (since ${new Date(AC.since).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}).`));
+
+    const langs = AC.exts.map(([x, v]) => [LANG[x] || '.' + x, v]);
+    const merged = Object.entries(langs.reduce((o, [k, v]) => (o[k] = (o[k] || 0) + v, o), {})).sort((a, b) => b[1] - a[1]).slice(0, 5);
+    cards.push(card(++n, 'th-aqua', 'Commands & languages', `
+  <h2><code class="cmd">${esc(AC.cmds[0]?.[0] || '—')}</code></h2>
+  <p class="lead">was the command your agents ran most: <b>${fmtInt(AC.cmds[0]?.[1] || 0)}</b> times</p>
+  <div class="label">Top commands</div>
+  <div class="ranks">${bars(AC.cmds.slice(0, 6), '#00a888')}</div>
+  <div class="label">Languages edited</div>
+  <div class="ranks">${bars(merged, '#9887ef')}</div>`, 'Counted per command in each shell call, and per file in each edit.'));
+  }
 
   // 12 — marathon
   const mr = d.marathon, dur = (mr.end - mr.start) / 36e5;
@@ -379,6 +445,7 @@ h2{font-size:1.85em;line-height:1.08;margin:0 0 .35em;font-weight:750;letter-spa
 .vs-row{margin-bottom:.75em}.vs-l{font-size:.72em;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);text-align:center}
 .vs-v{display:grid;font-weight:700;font-variant-numeric:tabular-nums}
 .vs-bar{display:flex;gap:2px;height:.5em;margin-top:.25em}.vs-bar i{display:block;height:100%;border-radius:1em}
+code.cmd{font-family:ui-monospace,'Cascadia Code',Consolas,monospace;font-size:.85em;background:#ffffff12;padding:.05em .3em;border-radius:.25em}
 .persona{font-size:2.6em;font-weight:800;line-height:1.05;letter-spacing:-.02em;background:linear-gradient(120deg,#f7a06f,#e24d8b 45%,#9887ef);-webkit-background-clip:text;background-clip:text;color:transparent;padding:.1em 0}
 .proj{background:#ffffff0d;border:1px solid #ffffff12;border-radius:.9em;padding:.7em .85em;font-size:.88em;margin-bottom:.55em}
 .foot{margin-top:auto;padding-top:.8em;font-size:.7em;color:#8a8f99}

@@ -1,0 +1,5 @@
+[
+  { "name": "Claude Pro", "provider": "claude", "monthly": 20 },
+  { "name": "ChatGPT Plus", "provider": "codex", "monthly": 20 },
+  { "name": "Crowbot.sh", "provider": "opencode", "via": "crowbot", "monthly": 20 }
+]

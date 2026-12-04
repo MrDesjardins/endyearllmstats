@@ -5,6 +5,9 @@ import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
 import readline from 'node:readline';
+import { claudeActivity, codexActivity, codexLimits, opencodeActivity } from './activity.mjs';
+
+const PARSER_V = 4; // bump to force a rescan of every log file
 
 const HOME = os.homedir();
 const WSL_HOMES = (() => {
@@ -20,6 +23,7 @@ export const ROOT = path.dirname(new URL(import.meta.url).pathname.replace(/^\/(
 const LEDGER_DIR = path.join(ROOT, 'ledger');
 const LEDGER = path.join(LEDGER_DIR, 'records.jsonl');
 const FILE_INDEX = path.join(LEDGER_DIR, 'files.json');
+const ACTIVITY = path.join(LEDGER_DIR, 'activity.jsonl');
 const T3_CACHE = (() => { // newest usage-scan-cache-v*.json (the version number changes with T3 updates)
   const dir = path.join(HOME, '.t3', 'userdata');
   try {
@@ -84,11 +88,13 @@ async function* lines(file) {
   for await (const l of rl) yield l;
 }
 
-async function parseClaude(file, where) {
+async function parseClaude(file, where, acts) {
   const recs = new Map();
   for await (const l of lines(file)) {
-    if (!l.includes('"usage"') || !l.includes('"assistant"')) continue;
+    const isTool = l.includes('"tool_use"') || l.includes('isApiErrorMessage');
+    if (!isTool && (!l.includes('"usage"') || !l.includes('"assistant"'))) continue;
     let o; try { o = JSON.parse(l); } catch { continue; }
+    if (isTool) acts.push(...claudeActivity(o, where));
     const m = o.message; if (!m || !m.usage || o.type !== 'assistant') continue;
     if (!m.model || m.model === '<synthetic>') continue;
     const u = m.usage;
@@ -109,15 +115,18 @@ async function parseClaude(file, where) {
   return [...recs.values()];
 }
 
-async function parseCodex(file, where) {
+async function parseCodex(file, where, acts) {
   const out = [];
   let session = null, cwd = null, model = null, tier = null, lastTotal = null;
   for await (const l of lines(file)) {
     if (!l) continue;
     const isTC = l.includes('"token_count"');
-    if (!isTC && !l.includes('"session_meta"') && !l.includes('"turn_context"') && !l.includes('thread_settings_applied')) continue;
+    const isCall = l.includes('"response_item"') && l.includes('_call"');
+    if (!isTC && !isCall && !l.includes('"session_meta"') && !l.includes('"turn_context"') && !l.includes('thread_settings_applied')) continue;
     let o; try { o = JSON.parse(l); } catch { continue; }
     const p = o.payload || {};
+    if (isCall && o.type === 'response_item' && /_call$/.test(p.type || '')) { acts.push(...codexActivity(p, Date.parse(o.timestamp), where)); continue; }
+    if (isTC && p.rate_limits) acts.push(...codexLimits(p.rate_limits, Date.parse(o.timestamp), where));
     if (o.type === 'session_meta') { session = p.session_id || p.id || session; cwd = p.cwd || cwd; continue; }
     if (o.type === 'turn_context') { model = p.model || model; cwd = p.cwd || cwd; continue; }
     if (p.type === 'thread_settings_applied') {
@@ -161,7 +170,7 @@ function opencodeRecord(o, where) {
   return rec.t && rec.i + rec.cr + rec.cw + rec.o > 0 ? rec : null;
 }
 
-async function parseOpenCode(home, where, log) {
+async function parseOpenCode(home, where, log, acts) {
   const out = [];
   const base = path.join(home, '.local', 'share', 'opencode');
   let dbPath = path.join(base, 'opencode.db');
@@ -181,6 +190,13 @@ async function parseOpenCode(home, where, log) {
         const rec = opencodeRecord({ ...o, id: o.id || r.id, sessionID: o.sessionID || r.session_id }, where);
         if (rec) out.push(rec);
       }
+      // Pull only the small fields: tool parts also hold full tool output, which is huge.
+      const parts = db.prepare(`select id, time_created t, json_extract(data,'$.tool') tool,
+          json_extract(data,'$.state.input.filePath') fp, json_extract(data,'$.state.input.command') cmd
+        from part where json_extract(data,'$.type') = 'tool'`).all();
+      for (const r of parts) {
+        acts.push(...opencodeActivity({ type: 'tool', id: r.id, tool: r.tool, time: { start: r.t }, state: { input: { filePath: r.fp, command: r.cmd } } }, where));
+      }
       db.close();
     } catch (e) { log(`    ! ${dbPath}: ${e.message}`); }
     finally { if (tmp) fs.rmSync(tmp, { recursive: true, force: true }); }
@@ -197,6 +213,51 @@ function walkJson(dir, out = []) {
   for (const e of ents) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) walkJson(p, out); else if (e.name.endsWith('.json')) out.push(p);
+  }
+  return out;
+}
+
+// ---------- Cursor usage CSV (cursor.com dashboard → Usage → Export CSV) ----------
+// Cursor keeps token usage server-side only; drop exported CSVs into ./imports/.
+function parseCsvLine(line) {
+  const out = []; let cur = '', q = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (q) { if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; } else if (ch === '"') q = false; else cur += ch; }
+    else if (ch === '"') q = true; else if (ch === ',') { out.push(cur); cur = ''; } else cur += ch;
+  }
+  out.push(cur); return out;
+}
+function cursorCsvRecords(log) {
+  const dir = path.join(ROOT, 'imports'); const out = [];
+  let files = []; try { files = fs.readdirSync(dir).filter(f => /\.csv$/i.test(f)); } catch { return out; }
+  for (const f of files) {
+    const rows = fs.readFileSync(path.join(dir, f), 'utf8').replace(/^﻿/, '').split(/\r?\n/).filter(Boolean).map(parseCsvLine);
+    if (rows.length < 2) continue;
+    const h = rows[0].map(x => x.trim().toLowerCase());
+    const col = (...res) => h.findIndex(x => res.some(re => re.test(x)));
+    const cDate = col(/^date/), cModel = col(/^model/), cKind = col(/^kind/),
+      cInW = col(/input.*w\/ cache write/, /input.*with cache write/), cInWo = col(/input.*w\/o cache write/, /input.*without cache write/), cIn = col(/^input/),
+      cRead = col(/cache read/), cOut = col(/^output/), cTot = col(/^total/), cCost = col(/^cost/, /^amount/);
+    if (cDate < 0 || cModel < 0) { log(`    ! ${f}: not a Cursor usage export (no Date/Model columns)`); continue; }
+    const seen = {};
+    for (const r of rows.slice(1)) {
+      const num = i => (i >= 0 ? +String(r[i] || '').replace(/[$,\s]/g, '') || 0 : 0);
+      const t = Date.parse(r[cDate]); if (!t) continue;
+      const read = num(cRead), outT = num(cOut);
+      let inWo = cInWo >= 0 ? num(cInWo) : num(cIn), inW = cInW >= 0 ? num(cInW) : inWo;
+      if (!inWo && !inW && !read && !outT && cTot >= 0) inWo = num(cTot); // only a total column
+      const cw = Math.max(0, inW - inWo);
+      const sig = `${t}|${r[cModel]}|${inW}|${inWo}|${read}|${outT}`;
+      const n = (seen[sig] = (seen[sig] || 0) + 1);
+      const costTxt = cCost >= 0 ? String(r[cCost] || '') : '';
+      out.push({
+        k: `u:${sig}#${n}`, t, p: 'cursor', w: 'cursor.com', m: String(r[cModel] || 'unknown').trim(), s: 'cursor:' + new Date(t).toDateString(),
+        j: '(Cursor)', i: inWo, cw, cr: read, cw1h: 0, o: outT, r: 0,
+        usd: /\d/.test(costTxt) ? +costTxt.replace(/[^0-9.]/g, '') : null, kind: cKind >= 0 ? r[cKind] : undefined,
+      });
+    }
+    log(`  cursor  csv     ${f}: ${rows.length - 1} rows`);
   }
   return out;
 }
@@ -281,6 +342,9 @@ export async function collect({ log = console.log } = {}) {
   const before = ledger.size;
   let index = {};
   try { index = JSON.parse(fs.readFileSync(FILE_INDEX, 'utf8')); } catch {}
+  const activity = new Map();
+  if (fs.existsSync(ACTIVITY)) for (const l of fs.readFileSync(ACTIVITY, 'utf8').split('\n')) { if (l) try { const e = JSON.parse(l); activity.set(e.k, e); } catch {} }
+  const addActs = list => { for (const e of list) { const prev = activity.get(e.k); if (e.a === 'rl' && prev && prev.pct > e.pct) continue; activity.set(e.k, e); } };
 
   const knownProjectByDir = new Map();
   const coverage = {};
@@ -290,11 +354,11 @@ export async function collect({ log = console.log } = {}) {
     log(`  ${src.provider.padEnd(6)} ${src.where.padEnd(7)} ${files.length} files  ${src.dir}`);
     for (const f of files) {
       let st; try { st = fs.statSync(f); } catch { continue; }
-      const sig = `${st.size}:${st.mtimeMs}`;
+      const sig = `${PARSER_V}:${st.size}:${st.mtimeMs}`;
       if (src.provider === 'claude' && index[f]?.proj) knownProjectByDir.set(f.split(/[\\/]\.claude[\\/]projects[\\/]/)[1]?.split(/[\\/]/)[0], index[f].proj);
       if (index[f]?.sig === sig) { skipped++; continue; }
-      let recs = [];
-      try { recs = src.provider === 'claude' ? await parseClaude(f, src.where) : await parseCodex(f, src.where); }
+      let recs = []; const acts = [];
+      try { recs = src.provider === 'claude' ? await parseClaude(f, src.where, acts) : await parseCodex(f, src.where, acts); addActs(acts); }
       catch (e) { log(`    ! ${f}: ${e.message}`); continue; }
       for (const r of recs) ledger.set(r.k, r);
       const proj = recs.find(r => r.j)?.j;
@@ -305,10 +369,13 @@ export async function collect({ log = console.log } = {}) {
   }
   for (const h of [HOME, ...WSL_HOMES]) {
     const where = h === HOME ? 'windows' : 'wsl';
-    const recs = await parseOpenCode(h, where, log);
+    const acts = [];
+    const recs = await parseOpenCode(h, where, log, acts);
+    addActs(acts);
     if (recs.length) log(`  opencode ${where.padEnd(7)} ${recs.length} assistant messages`);
     for (const r of recs) ledger.set(r.k, r);
   }
+  for (const r of cursorCsvRecords(log)) ledger.set(r.k, r);
   let rescued = 0;
   for (const r of rescueFromT3(knownProjectByDir)) {
     if (!ledger.has(r.k)) { ledger.set(r.k, r); rescued++; }
@@ -327,6 +394,9 @@ export async function collect({ log = console.log } = {}) {
   fs.writeFileSync(tmp, [...ledger.values()].sort((a, b) => a.t - b.t).map(r => JSON.stringify(r)).join('\n') + '\n');
   fs.renameSync(tmp, LEDGER);
   fs.writeFileSync(FILE_INDEX, JSON.stringify(index));
+  fs.writeFileSync(ACTIVITY + '.tmp', [...activity.values()].map(e => JSON.stringify(e)).join('\n') + '\n');
+  fs.renameSync(ACTIVITY + '.tmp', ACTIVITY);
+  log(`  activity: ${activity.size} tool calls / limit events`);
   log(`  scanned ${scanned} files (${skipped} unchanged), rescued ${rescued} records from T3 cache, ledger ${before} -> ${ledger.size} records`);
   return [...ledger.values()];
 }
@@ -345,4 +415,9 @@ export function t3CacheTotals() {
     tot[k] = (tot[k] || 0) + (r[3] || 0) + (r[4] || 0) + (r[5] || 0) + (r[6] || 0);
   }
   return { since, tot };
+}
+
+export function loadActivity() {
+  if (!fs.existsSync(ACTIVITY)) return [];
+  return fs.readFileSync(ACTIVITY, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
 }
