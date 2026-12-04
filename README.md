@@ -1,10 +1,17 @@
 # endyearllmstats
 
-A "year in review" of your coding-agent LLM usage: 14 phone-portrait (9:16) cards covering total tokens, busiest day,
+A "year in review" of your coding-agent LLM usage: 18 phone-portrait (9:16) cards covering total tokens, busiest day,
 favourite model by tokens and by money, monthly charts, model eras, work-hours heatmap, streaks, top projects,
 tool face-off, biggest session, cache savings and a persona.
 
 T3 Code's usage view only covers 90 days. This tool reads the raw local logs for the whole year.
+
+## Example
+
+My 2026, rendered on Dec 3. Click the image to watch the 1-minute video, with its generated soundtrack
+([docs/example-2026.mp4](docs/example-2026.mp4)).
+
+[![All 18 cards of the 2026 example](docs/example-2026-cards.jpg)](docs/example-2026.mp4)
 
 ## Sources
 
