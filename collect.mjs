@@ -201,6 +201,49 @@ function walkJson(dir, out = []) {
   return out;
 }
 
+// ---------- Claude Code /stats cache ----------
+// ~/.claude/stats-cache.json keeps per-day input+output tokens per model (dailyModelTokens) and per-model totals
+// including cache (modelUsage), even after transcripts are deleted. For each day/model we add an estimated record
+// for whatever the real records don't already cover. Cache tokens use that model's cache/io ratio over the window.
+function statsCacheRecords(home, where, ledger) {
+  const file = path.join(home, '.claude', 'stats-cache.json');
+  let d; try { d = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  const sameSource = r => r.p === 'claude' && !r.est && (where === 'wsl' ? r.w === 'wsl' : r.w !== 'wsl');
+  const pad = n => String(n).padStart(2, '0');
+  const realIO = new Map(); // "date model" -> input+output from real records
+  for (const r of ledger.values()) {
+    if (!sameSource(r)) continue;
+    const t = new Date(r.t), k = `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())} ${r.m}`;
+    realIO.set(k, (realIO.get(k) || 0) + r.i + r.o);
+  }
+  const hours = Array.from({ length: 24 }, (_, h) => d.hourCounts?.[h] || 0);
+  const sessionsByDay = Object.fromEntries((d.dailyActivity || []).map(a => [a.date, a.sessionCount || 0]));
+  const out = [];
+  for (const day of d.dailyModelTokens || []) {
+    const models = Object.entries(day.tokensByModel || {});
+    let firstOfDay = true;
+    for (const [m, io] of models) {
+      const u = d.modelUsage?.[m]; if (!u || io <= 0) continue;
+      const uio = (u.inputTokens || 0) + (u.outputTokens || 0); if (!uio) continue;
+      const missing = io - (realIO.get(`${day.date} ${m}`) || 0);
+      if (missing <= io * 0.02) continue; // real logs already cover this day
+      const f = missing / uio;
+      out.push({
+        k: `e:${where}:${day.date}:${m}`, t: +new Date(day.date + 'T12:00'), p: 'claude', w: where, m,
+        s: `est:${where}:${day.date}`, j: '(from /stats cache)', est: 1,
+        i: Math.round((u.inputTokens || 0) * f), o: Math.round((u.outputTokens || 0) * f), r: 0,
+        cr: Math.round((u.cacheReadInputTokens || 0) * f), cw: Math.round((u.cacheCreationInputTokens || 0) * f), cw1h: 0,
+        // Days with hundreds of 1–2 message sessions are scripted `claude -p` runs: count at most
+        // 8 interactive sessions per day and keep the rest as headless runs.
+        ns: firstOfDay ? Math.min(sessionsByDay[day.date] || 1, 8) : 0,
+        nh: firstOfDay ? Math.max(0, (sessionsByDay[day.date] || 0) - 8) : 0, hw: hours,
+      });
+      firstOfDay = false;
+    }
+  }
+  return out;
+}
+
 // Records from T3's scan cache for transcripts that no longer exist on disk.
 function rescueFromT3(knownProjectByDir) {
   let d;
@@ -270,6 +313,16 @@ export async function collect({ log = console.log } = {}) {
   for (const r of rescueFromT3(knownProjectByDir)) {
     if (!ledger.has(r.k)) { ledger.set(r.k, r); rescued++; }
   }
+  let estimated = 0;
+  for (const h of [HOME, ...WSL_HOMES]) {
+    const where = h === HOME ? 'windows' : 'wsl';
+    const recs = statsCacheRecords(h, where, ledger);
+    if (!recs) continue; // no stats cache: keep estimates saved by earlier runs
+    for (const [k, r] of ledger) if (r.est && r.w === where) ledger.delete(k);
+    for (const r of recs) ledger.set(r.k, r);
+    estimated += recs.length;
+  }
+  if (estimated) log(`  added ${estimated} day/model estimates from Claude Code's /stats cache`);
   const tmp = LEDGER + '.tmp';
   fs.writeFileSync(tmp, [...ledger.values()].sort((a, b) => a.t - b.t).map(r => JSON.stringify(r)).join('\n') + '\n');
   fs.renameSync(tmp, LEDGER);

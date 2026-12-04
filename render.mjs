@@ -60,7 +60,8 @@ export function render(d, modelName) {
     <div><b>${T.activeDays}</b><span>active days</span></div>
     <div><b>${fmtInt(T.requests)}</b><span>model calls</span></div>
     <div><b>${T.projects}</b><span>projects</span></div>
-  </div>`, esc(span) + ' · Claude Code, Codex & OpenCode · Windows + WSL'));
+  </div>`, esc(span) + ' · Claude Code, Codex & OpenCode · Windows + WSL' +
+    (T.estTokens ? ` · ${fmtTok(T.estTokens)} rebuilt from Claude Code’s daily /stats cache where transcripts were deleted` : '')));
 
   // 2 — anatomy & scale
   const parts = [
@@ -243,7 +244,8 @@ export function render(d, modelName) {
   ${row('Model calls', fmtInt, p => p.requests)}
   ${row('Tokens written (output)', fmtTok, p => p.o)}
   ${row('Avg tokens per session', fmtTok, p => p.tokens / (p.sessions || 1))}`,
-    via ? `OpenCode ran through ${esc(via)}; its cost is what the router actually charged.` : ''));
+    [via ? `OpenCode ran through ${esc(via)}; its cost is what the router actually charged.` : '',
+     T.headless ? `Claude Code also ran ~${fmtInt(T.headless)} scripted <code>claude -p</code> calls (WSL), not counted as sessions.` : ''].filter(Boolean).join(' ')));
 
   // 11 — projects
   const maxP = d.projects[0]?.tokens || 1;

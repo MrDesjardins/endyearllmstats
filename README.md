@@ -14,6 +14,7 @@ T3 Code's usage view only covers 90 days. This tool reads the raw local logs for
 | Codex | `~/.codex/sessions/**/*.jsonl(.zst)` and `archived_sessions` |
 | OpenCode (Crowbot.sh, local models, ...) | `~/.local/share/opencode/opencode.db` and the older `storage/message/*.json` |
 | T3 Code usage cache | `~/.t3/userdata/usage-scan-cache-v*.json`: records for Claude transcripts that were already deleted |
+| Claude Code `/stats` cache | `~/.claude/stats-cache.json`: daily input+output per model, and per-model cache totals, kept after transcripts are deleted. Used to estimate only the days and models the real logs don't cover. Days with hundreds of 1–2 message sessions count as scripted `claude -p` runs (at most 8 interactive sessions a day). |
 
 Each source is read from Windows and from WSL (`\\wsl.localhost\Ubuntu\home\*`).
 

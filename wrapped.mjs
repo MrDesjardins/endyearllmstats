@@ -49,30 +49,35 @@ for (const r of R) {
   r.d = new Date(r.t);
 }
 
-const T = { tokens: 0, cost: 0, i: 0, cr: 0, cw: 0, o: 0, r: 0, requests: R.length, nocache: 0 };
+const T = { tokens: 0, cost: 0, i: 0, cr: 0, cw: 0, o: 0, r: 0, requests: R.filter(r => !r.est).length, nocache: 0, estTokens: 0 };
+// Estimated day/model records (from Claude Code's /stats cache) stand for ns sessions and have no exact hour.
+const sessIds = r => r.est ? Array.from({ length: r.ns || 0 }, (_, k) => `${r.s}#${k}`) : [r.s];
+const hourShares = r => { if (!r.est) return [[r.d.getHours(), 1]]; const w = r.hw || [], s = w.reduce((a, b) => a + b, 0); return s ? w.map((v, h) => [h, v / s]) : [[12, 1]]; };
 const months = Array.from({ length: 12 }, () => ({ claude: 0, codex: 0, opencode: 0, cost: 0, models: {} }));
 const days = {}, dayCost = {}, daySessions = {}, dayModels = {}, dayProjects = {};
 const models = {}, providers = {}, projects = {}, sessions = {};
 const hourDow = Array.from({ length: 7 }, () => Array(24).fill(0));
 for (const r of R) {
   const t = tok(r);
+  if (r.est) { T.estTokens += t; T.headless = (T.headless || 0) + (r.nh || 0); }
   T.tokens += t; T.cost += r.$; T.i += r.i; T.cr += r.cr; T.cw += r.cw; T.o += r.o; T.r += r.r; T.nocache += r.$nc;
   const mo = months[r.d.getMonth()];
   mo[r.p] += t; mo.cost += r.$; add(mo.models, r.m, t);
   const dk = dayKey(r.d);
   add(days, dk, t); add(dayCost, dk, r.$);
-  (daySessions[dk] ||= new Set()).add(r.s);
-  add((dayModels[dk] ||= {}), r.m, t); add((dayProjects[dk] ||= {}), r.j || '(unknown)', t);
+  for (const id of sessIds(r)) (daySessions[dk] ||= new Set()).add(id);
+  add((dayModels[dk] ||= {}), r.m, t); dayProjects[dk] ||= {}; if (!r.est) add(dayProjects[dk], r.j || '(unknown)', t);
   const md = (models[r.m] ||= { tokens: 0, cost: 0, requests: 0, p: r.p });
-  md.tokens += t; md.cost += r.$; md.requests++;
+  md.tokens += t; md.cost += r.$; if (!r.est) md.requests++;
   const pv = (providers[r.p] ||= { tokens: 0, cost: 0, requests: 0, sessions: new Set(), o: 0, via: {} });
   if (r.v) add(pv.via, r.v, tok(r));
-  pv.tokens += t; pv.cost += r.$; pv.requests++; pv.sessions.add(r.s); pv.o += r.o;
+  pv.tokens += t; pv.cost += r.$; if (!r.est) pv.requests++; for (const id of sessIds(r)) pv.sessions.add(id); pv.o += r.o;
+  for (const [h, f] of hourShares(r)) hourDow[(r.d.getDay() + 6) % 7][h] += t * f;
+  if (r.est) continue; // no project or real session for estimates
   const pj = (projects[r.j || '(unknown)'] ||= { tokens: 0, cost: 0, sessions: new Set() });
   pj.tokens += t; pj.cost += r.$; pj.sessions.add(r.s);
   const ss = (sessions[r.p + r.s] ||= { tokens: 0, cost: 0, start: r.t, end: r.t, models: {}, j: r.j, p: r.p, requests: 0 });
   ss.tokens += t; ss.cost += r.$; ss.start = Math.min(ss.start, r.t); ss.end = Math.max(ss.end, r.t); add(ss.models, r.m, t); ss.requests++;
-  hourDow[(r.d.getDay() + 6) % 7][r.d.getHours()] += t;
 }
 const top = o => Object.entries(o).sort((a, b) => b[1] - a[1]);
 const dayList = Object.keys(days).sort();
@@ -80,8 +85,8 @@ const busiest = top(days)[0];
 const busiestCost = top(dayCost)[0];
 const bDay = busiest && {
   date: busiest[0], tokens: busiest[1], cost: dayCost[busiest[0]], sessions: daySessions[busiest[0]].size,
-  model: top(dayModels[busiest[0]])[0][0], project: top(dayProjects[busiest[0]])[0][0],
-  hours: (() => { const h = Array(24).fill(0); for (const r of R) if (dayKey(r.d) === busiest[0]) h[r.d.getHours()] += tok(r); return h; })(),
+  model: top(dayModels[busiest[0]])[0][0], project: top(dayProjects[busiest[0]])[0]?.[0] || 'not recorded',
+  hours: (() => { const h = Array(24).fill(0); for (const r of R) if (dayKey(r.d) === busiest[0]) for (const [hh, f] of hourShares(r)) h[hh] += tok(r) * f; return h; })(),
 };
 
 // streaks
@@ -124,20 +129,21 @@ const isPartial = now < yearEnd;
 const timeWord = night > 0.25 ? 'Night-Shift' : early > 0.18 ? 'Early-Bird' : weekend > 0.35 ? 'Weekend' : 'Steady';
 const topShare = modelList[0] ? modelList[0].tokens / T.tokens : 0;
 const cacheShare = T.cr / ((T.i + T.cr + T.cw) || 1);
-const avgSession = T.tokens / (Object.keys(sessions).length || 1);
+const totalSessions = Object.values(providers).reduce((s, p) => s + p.sessions.size, 0);
+const avgSession = T.tokens / (totalSessions || 1);
 const noun = topShare < 0.3 ? 'Model Polyglot' : cacheShare > 0.92 ? 'Context Hoarder'
-  : avgSession > 20e6 ? 'Marathoner' : Object.keys(sessions).length > 600 ? 'Sprinter' : 'Builder';
+  : avgSession > 20e6 ? 'Marathoner' : totalSessions > 600 ? 'Sprinter' : 'Builder';
 
 const coverage = {};
 for (const r of recs) {
-  const k = `${{ claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode' }[r.p]}${r.v ? ' (' + r.v + ')' : ''} · ${r.w === 'wsl' ? 'WSL' : r.w === 't3-cache' ? 'rescued from T3 cache' : 'Windows'}`;
+  const k = `${{ claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode' }[r.p]}${r.v ? ' (' + r.v + ')' : ''} · ${r.w === 'wsl' ? 'WSL' : r.w === 't3-cache' ? 'rescued from T3 cache' : 'Windows'}${r.est ? ' · daily estimates from /stats cache' : ''}`;
   const c = (coverage[k] ||= { first: r.t, last: r.t, n: 0 });
   c.first = Math.min(c.first, r.t); c.last = Math.max(c.last, r.t); c.n++;
 }
 
 const data = {
   year: YEAR, generated: now.toISOString(), isPartial, daysLeft,
-  totals: { ...T, sessions: Object.keys(sessions).length, activeDays: dayList.length, projects: Object.keys(projects).length },
+  totals: { ...T, sessions: totalSessions, activeDays: dayList.length, projects: Object.keys(projects).length },
   months: months.map((m, i) => ({ i, claude: m.claude, codex: m.codex, opencode: m.opencode, cost: m.cost, top: top(m.models).slice(0, 8) })),
   days, dayCost, busiest: bDay, busiestCost: busiestCost && { date: busiestCost[0], cost: busiestCost[1], tokens: days[busiestCost[0]] },
   firstDay: dayList[0], lastDay: dayList[dayList.length - 1],
