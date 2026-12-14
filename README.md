@@ -8,7 +8,7 @@ T3 Code's usage view only covers 90 days. This tool reads the raw local logs for
 
 ## Example
 
-My 2026, rendered on Dec 3. Click the image to watch the 1-minute video, with its generated soundtrack
+My 2026, rendered on Dec 13. Click the image to watch the 1-minute video, with its generated soundtrack
 ([docs/example-2026.mp4](docs/example-2026.mp4)).
 
 [![All 18 cards of the 2026 example](docs/example-2026-cards.jpg)](docs/example-2026.mp4)
